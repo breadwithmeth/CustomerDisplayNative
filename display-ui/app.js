@@ -377,7 +377,7 @@ function applyEvent(event) {
       break
     }
     case 'ads/playlist': {
-      setAdPlaylist(event.items)
+      setAdPlaylist(event.items, event.full, event.half)
       break
     }
     case 'demo/run': {
@@ -668,7 +668,9 @@ const ADS = [
   },
 ]
 
-let localAds = []
+let localAds = []      // файлы из корня папки (старый режим: общие для обоих экранов)
+let localAdsFull = []  // подпапка full — заставка на весь экран
+let localAdsHalf = []  // подпапка half — правая панель при чеке
 let failedAds = new Set()
 let waitingIndex = 0
 let shoppingIndex = 0
@@ -722,22 +724,43 @@ function qrSvg(seed) {
   return `<svg viewBox="0 0 ${size} ${size}" fill="#111214" shape-rendering="crispEdges">${rects}</svg>`
 }
 
-function getAds() {
-  const source = localAds.length > 0 ? localAds : ADS
+function localAdsFor(hostId) {
+  // Свои файлы режима; если их нет — файлы другого режима; затем общие из корня.
+  const own = hostId === 'shoppingAdLayers' ? localAdsHalf : localAdsFull
+  const other = hostId === 'shoppingAdLayers' ? localAdsFull : localAdsHalf
+  if (own.length > 0) return own
+  if (other.length > 0) return other
+  return localAds
+}
+
+function getAds(hostId) {
+  const host = hostId || activeAdHost() || 'waitingAdLayers'
+  const local = localAdsFor(host)
+  const source = local.length > 0 ? local : ADS
   const available = source.filter((ad) => !failedAds.has(ad))
   if (available.length > 0 || source === ADS) return available
   // Все локальные файлы оказались битыми — не крутим их по кругу.
   return ADS.filter((ad) => !failedAds.has(ad))
 }
 
-function setAdPlaylist(items) {
-  const next = Array.isArray(items) ? items.filter((item) =>
+function normalizeAdItems(items) {
+  return Array.isArray(items) ? items.filter((item) =>
     item && (item.kind === 'image' || item.kind === 'video') &&
     typeof item.url === 'string' && item.url.length > 0
   ).map((item) => ({ kind: item.kind, url: item.url })) : []
+}
 
-  if (JSON.stringify(next) === JSON.stringify(localAds)) return
+function setAdPlaylist(items, full, half) {
+  const next = normalizeAdItems(items)
+  const nextFull = normalizeAdItems(full)
+  const nextHalf = normalizeAdItems(half)
+
+  if (JSON.stringify(next) === JSON.stringify(localAds) &&
+      JSON.stringify(nextFull) === JSON.stringify(localAdsFull) &&
+      JSON.stringify(nextHalf) === JSON.stringify(localAdsHalf)) return
   localAds = next
+  localAdsFull = nextFull
+  localAdsHalf = nextHalf
   failedAds = new Set()
   waitingIndex = 0
   shoppingIndex = 0
@@ -800,7 +823,7 @@ function clearAd(hostId) {
 }
 
 function setAd(hostId, index) {
-  const ads = getAds()
+  const ads = getAds(hostId)
   if (ads.length === 0) {
     clearAd(hostId)
     return
@@ -845,27 +868,30 @@ function canPlayAd(hostId) {
 function handleAdError(hostId, ad, item) {
   if (!isCurrentAd(hostId, ad)) return
   failedAds.add(item)
-  const ads = getAds()
-  const fellBack = localAds.length > 0 && localAds.every((local) => failedAds.has(local))
   adTimerTick = 0
 
-  if (fellBack) {
-    waitingIndex = 0
-    shoppingIndex = 0
-  } else {
-    waitingIndex = ads.length > 0 ? waitingIndex % ads.length : 0
-    shoppingIndex = ads.length > 0 ? shoppingIndex % ads.length : 0
-  }
-
   for (const host of ['waitingAdLayers', 'shoppingAdLayers']) {
+    const ads = getAds(host)
+    const local = localAdsFor(host)
+    const fellBack = local.length > 0 && local.every((l) => failedAds.has(l))
+    const isWaiting = host === 'waitingAdLayers'
+    if (fellBack) {
+      if (isWaiting) waitingIndex = 0
+      else shoppingIndex = 0
+    } else if (isWaiting) {
+      waitingIndex = ads.length > 0 ? waitingIndex % ads.length : 0
+    } else {
+      shoppingIndex = ads.length > 0 ? shoppingIndex % ads.length : 0
+    }
+
     const shown = currentAdItems.get(host)
     if (!shown) continue
     const newIndex = ads.indexOf(shown)
     if (newIndex >= 0) {
-      if (host === 'waitingAdLayers') waitingIndex = newIndex
+      if (isWaiting) waitingIndex = newIndex
       else shoppingIndex = newIndex
     } else {
-      setAd(host, host === 'waitingAdLayers' ? waitingIndex : shoppingIndex)
+      setAd(host, isWaiting ? waitingIndex : shoppingIndex)
     }
   }
   updateAdSelect()
@@ -896,7 +922,7 @@ function wireAdMedia(hostId, ad, item) {
   if (item.kind !== 'video') return
   media.addEventListener('ended', () => {
     if (!isCurrentAd(hostId, ad)) return
-    if (getAds().length === 1) {
+    if (getAds(hostId).length === 1) {
       media.currentTime = 0
       playAdVideo(hostId, ad, media)
     } else if (canPlayAd(hostId)) {
@@ -916,7 +942,7 @@ function syncAdPlayback() {
       continue
     }
     if (video.ended) {
-      if (getAds().length > 1) {
+      if (getAds(hostId).length > 1) {
         nextAd(hostId,
           () => hostId === 'waitingAdLayers' ? waitingIndex : shoppingIndex,
           (v) => { if (hostId === 'waitingAdLayers') waitingIndex = v; else shoppingIndex = v })
@@ -936,7 +962,7 @@ function updateAdSelect(reset = false) {
     const option = el('option')
     option.value = String(i)
     option.textContent = ad.kind === 'video' ? `Видео ${i + 1}` :
-      (localAds.length > 0 ? `Картинка ${i + 1}` : `Креатив ${i + 1}`)
+      (localAdsFor(activeAdHost() || 'waitingAdLayers').length > 0 ? `Картинка ${i + 1}` : `Креатив ${i + 1}`)
     select.appendChild(option)
   })
   select.value = previous !== '' && Number(previous) < getAds().length ? previous : ''
@@ -952,7 +978,7 @@ function renderDots() {
 }
 
 function nextAd(hostId, getCurrent, setCurrent) {
-  const ads = getAds()
+  const ads = getAds(hostId)
   adTimerTick = 0
   if (ads.length === 0) {
     clearAd(hostId)
@@ -965,8 +991,8 @@ function nextAd(hostId, getCurrent, setCurrent) {
 let lastScreenForAds = ''
 
 function syncAds() {
-  const ads = getAds()
   for (const host of ['waitingAdLayers', 'shoppingAdLayers']) {
+    const ads = getAds(host)
     const getCurrent = host === 'waitingAdLayers' ? () => waitingIndex : () => shoppingIndex
     const setCurrent = host === 'waitingAdLayers' ? (v) => (waitingIndex = v) : (v) => (shoppingIndex = v)
     if (ads.length === 0) {

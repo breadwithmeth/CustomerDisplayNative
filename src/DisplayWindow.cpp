@@ -752,46 +752,72 @@ struct LocalMediaEntry
     const wchar_t* kind;
 };
 
-std::wstring ScanLocalMediaPlaylist(const std::wstring& folder, size_t& fileCount)
+/** Файлы одной папки (без подпапок), отсортированные по имени */
+std::vector<LocalMediaEntry> ScanMediaDir(const std::wstring& folder)
 {
-    fileCount = 0;
     std::vector<LocalMediaEntry> files;
-    if (!folder.empty())
+    if (folder.empty())
+        return files;
+    std::wstring pattern = folder;
+    if (pattern.back() != L'\\' && pattern.back() != L'/') pattern += L'\\';
+    pattern += L'*';
+    WIN32_FIND_DATAW fd;
+    HANDLE h = ::FindFirstFileW(pattern.c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE)
     {
-        std::wstring pattern = folder;
-        if (pattern.back() != L'\\' && pattern.back() != L'/') pattern += L'\\';
-        pattern += L'*';
-        WIN32_FIND_DATAW fd;
-        HANDLE h = ::FindFirstFileW(pattern.c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE)
+        do
         {
-            do
-            {
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-                    continue;
-                const wchar_t* kind = LocalMediaKind(fd.cFileName);
-                if (kind)
-                    files.push_back({ fd.cFileName, kind });
-            } while (::FindNextFileW(h, &fd));
-            ::FindClose(h);
-        }
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            const wchar_t* kind = LocalMediaKind(fd.cFileName);
+            if (kind)
+                files.push_back({ fd.cFileName, kind });
+        } while (::FindNextFileW(h, &fd));
+        ::FindClose(h);
     }
     std::sort(files.begin(), files.end(), [](const LocalMediaEntry& a, const LocalMediaEntry& b) {
         int ci = _wcsicmp(a.name.c_str(), b.name.c_str());
         return ci != 0 ? ci < 0 : a.name < b.name;
     });
+    return files;
+}
 
-    std::wstring json = L"{\"type\":\"ads/playlist\",\"items\":[";
+/** JSON-массив элементов; prefix — подпапка относительно app.localmedia ("full/" или "") */
+std::wstring MediaItemsJson(const std::vector<LocalMediaEntry>& files, const wchar_t* prefix, size_t& count)
+{
+    std::wstring json = L"[";
+    bool first = true;
     for (const auto& file : files)
     {
-        if (fileCount) json += L',';
+        if (!first) json += L',';
+        first = false;
         json += L"{\"kind\":\"";
         json += file.kind;
-        json += L"\",\"url\":\"https://app.localmedia/" +
-                JsonEscapeWide(UrlEncodeFileName(file.name)) + L"\"}";
-        ++fileCount;
+        json += L"\",\"url\":\"https://app.localmedia/";
+        json += prefix;
+        json += JsonEscapeWide(UrlEncodeFileName(file.name)) + L"\"}";
+        ++count;
     }
-    json += L"]}";
+    json += L"]";
+    return json;
+}
+
+std::wstring ScanLocalMediaPlaylist(const std::wstring& folder, size_t& fileCount)
+{
+    // items — файлы из корня (общие, старое поведение);
+    // full — подпапка "full" (заставка на весь экран);
+    // half — подпапка "half" (правая панель при чеке).
+    fileCount = 0;
+    std::wstring sub = folder;
+    if (!sub.empty() && sub.back() != L'\\' && sub.back() != L'/') sub += L'\\';
+
+    std::wstring json = L"{\"type\":\"ads/playlist\",\"items\":";
+    json += MediaItemsJson(ScanMediaDir(folder), L"", fileCount);
+    json += L",\"full\":";
+    json += MediaItemsJson(folder.empty() ? std::vector<LocalMediaEntry>() : ScanMediaDir(sub + L"full"), L"full/", fileCount);
+    json += L",\"half\":";
+    json += MediaItemsJson(folder.empty() ? std::vector<LocalMediaEntry>() : ScanMediaDir(sub + L"half"), L"half/", fileCount);
+    json += L"}";
     return json;
 }
 

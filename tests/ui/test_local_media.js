@@ -417,6 +417,21 @@ const st = pos.getState();
 check(st.screen === 'SHOPPING' && st.lines.length === 1 && st.lines[0].sumText === '89,00' &&
   st.totalText === 'ИТОГО: 89,00', 'пара «имя/цена» и итог БПО обрабатываются без изменений');
 
+console.log('Сценарий 9: подпапки full / half');
+pos.dispatch({ type: 'check/clear' });
+pos.dispatch({ type: 'ads/playlist', items: [],
+  full: [item('video', 'full/a.mp4')], half: [item('image', 'half/b.jpg')] });
+check(currentMedia(waitingHost, 'video')?.src === 'https://app.localmedia/full/a.mp4',
+  'заставка берёт файл из full');
+check(currentMedia(shoppingHost, 'img')?.src === 'https://app.localmedia/half/b.jpg',
+  'панель чека берёт файл из half');
+pos.dispatch({ type: 'ads/playlist', items: [], full: [item('image', 'full/a.jpg')], half: [] });
+check(currentMedia(shoppingHost, 'img')?.src === 'https://app.localmedia/full/a.jpg',
+  'нет half — панель чека берёт файлы full');
+pos.dispatch({ type: 'ads/playlist', items: [], full: [], half: [item('image', 'half/b.jpg')] });
+check(currentMedia(waitingHost, 'img')?.src === 'https://app.localmedia/half/b.jpg',
+  'нет full — заставка берёт файлы half');
+
 console.log('\nИтог: ' + (failures ? 'ЕСТЬ ОШИБКИ (' + failures + ')' : 'УСПЕХ') +
   ', проверок: ' + checks);
 process.exit(failures ? 1 : 0);
