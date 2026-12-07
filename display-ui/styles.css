@@ -654,7 +654,7 @@ button, select { font-family: inherit; }
 
 /* ============================ ФОТО В РЕКЛАМЕ ============================ */
 
-.adImg {
+.adImg, .adVideo {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -686,7 +686,7 @@ button, select { font-family: inherit; }
 /* Brand Campaign: текст поверх фото */
 .adBrand .adBrandMark, .adBrand .adBrandTag { z-index: 2; }
 
-/* реклама-картинка: занимает всю область без текста */
+/* реклама-картинка/видео: занимает всю область без текста */
 .adImgFull { display: block; background: #0C0D0F; }
 
 /* Без шапки: чек начинается сразу со списка */

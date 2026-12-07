@@ -70,7 +70,7 @@ std::wstring WcharPtrToWstring(const WCHAR_T* s)
 
 static const wchar_t g_kClassNames[] = L"CustomerDisplay";
 static const wchar_t* g_extensionName = L"CustomerDisplayNative";
-const wchar_t* g_extensionVersion = L"1.1.3.6";
+const wchar_t* g_extensionVersion = L"1.1.3.7";
 static const wchar_t* g_driverName = L"Дисплей покупателя (монитор)";
 static const wchar_t* g_driverDescription =
     L"Вывод информации на дисплей покупателя. В качестве дисплея используется "
@@ -1103,6 +1103,7 @@ bool IsWindowSettingName(const std::wstring& name)
     static const wchar_t* const names[] = {
         L"MonitorIndex", L"Fullscreen", L"BarHeightPct", L"FontScale",
         L"BackgroundColor", L"TextColor", L"AccentColor", L"SoundEnabled",
+        L"MediaFolder", L"ПапкаМедиа",
     };
     for (const wchar_t* n : names)
         if (_wcsicmp(name.c_str(), n) == 0)
@@ -1318,6 +1319,8 @@ bool CustomerDisplay::ParseSettings(const std::map<std::wstring, std::wstring>& 
             settings.accentColor = xmlutil::ParseColor(value, settings.accentColor);
         else if (name == L"SoundEnabled" || name == L"ЗвуковыеСигналы")
             settings.soundEnabled = isTrue;
+        else if (name == L"MediaFolder" || name == L"ПапкаМедиа")
+            settings.mediaFolder = value;
         else if (name == L"Columns" || name == L"СтолбцовВСтроке")
             columns = std::min(200, std::max(10, (int)asLong));
         else if (name == L"Rows" || name == L"СтрокНаЭкране")
@@ -1382,6 +1385,9 @@ std::wstring CustomerDisplay::BuildSettingsXml() const
            L"TypeValue=\"Number\" DefaultValue=\"30\"/>";
     xml += L"<Parameter Name=\"SoundEnabled\" Caption=\"Звуковые сигналы\" "
            L"TypeValue=\"Boolean\" DefaultValue=\"True\"/>";
+    xml += L"<Parameter Name=\"MediaFolder\" Caption=\"Папка с изображениями и видео\" "
+           L"Description=\"Локальная папка рекламы (JPG, PNG, BMP, GIF, WebP, MP4, WebM). Пусто — встроенные изображения\" "
+           L"TypeValue=\"String\" DefaultValue=\"\"/>";
     xml += L"</Group>";
     xml += L"<Group Caption=\"Оформление\">";
     xml += L"<Parameter Name=\"FontScale\" Caption=\"Масштаб шрифта, %\" "

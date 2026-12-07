@@ -29,6 +29,7 @@ struct DisplaySettings
     COLORREF textColor    = RGB(255, 255, 255);
     COLORREF accentColor  = RGB(255, 192, 0);
     bool     soundEnabled = true;
+    std::wstring mediaFolder;        // локальная папка рекламы; пусто — встроенные JPG
 };
 
 struct DisplayContent

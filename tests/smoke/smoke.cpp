@@ -298,6 +298,7 @@ int main(int argc, char** argv)
         CHECK(ok && TV_BOOL(&ret), "EquipmentParameters -> true");
         std::wstring xml = OutStr(&params[1]);
         CHECK(xml.find(L"MonitorIndex") != std::wstring::npos, "TableParameters содержит MonitorIndex");
+        CHECK(xml.find(L"MediaFolder") != std::wstring::npos, "TableParameters содержит MediaFolder");
         PrintXml(xml);
     }
 
@@ -313,16 +314,34 @@ int main(int argc, char** argv)
         comp->CallAsFunc(comp->FindMethod((const WCHAR_T*)L"DisconnectEquipment"), &ret, disc, 1);
     }
 
-    // --- ConnectEquipment: окно на мониторе 1 ---
+    // --- ConnectEquipment: окно на мониторе 1 + локальный медиаплейлист ---
+    wchar_t smokeTemp[MAX_PATH + 1] = { 0 };
+    ::GetTempPathW(MAX_PATH, smokeTemp);
+    std::wstring smokeBase = std::wstring(smokeTemp) + L"CustomerDisplayNative";
+    ::CreateDirectoryW(smokeBase.c_str(), nullptr);
+    std::wstring mediaFolder = smokeBase + L"\\smoke-media-" + std::to_wstring(::GetCurrentProcessId());
+    ::CreateDirectoryW(mediaFolder.c_str(), nullptr);
+    auto touchMedia = [&](const wchar_t* name) {
+        HANDLE f = ::CreateFileW((mediaFolder + L"\\" + name).c_str(), GENERIC_WRITE,
+                                 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) ::CloseHandle(f);
+        return f != INVALID_HANDLE_VALUE;
+    };
+    CHECK(touchMedia(L"01 видео.mp4") && touchMedia(L"02 image.jpg") && touchMedia(L"ignore.txt"),
+          "тестовая папка локальных медиа создана");
+    size_t localMediaMark = WebviewLogSize();
+
     std::wstring deviceId;
     {
         tVariant params[3]; memset(params, 0, sizeof(params));
         SetInStr(&params[1], L"CustomerDisplay");
-        SetInStr(&params[2],
+        std::wstring connection =
             L"<Parameters>"
             L"<Parameter Name=\"MonitorIndex\" Value=\"1\"/>"
             L"<Parameter Name=\"Fullscreen\" Value=\"true\"/>"
-            L"</Parameters>");
+            L"<Parameter Name=\"MediaFolder\" Value=\"" + mediaFolder + L"\"/>"
+            L"</Parameters>";
+        SetInStr(&params[2], connection.c_str());
         bool ok = comp->CallAsFunc(comp->FindMethod((const WCHAR_T*)L"ConnectEquipment"), &ret, params, 3);
         CHECK(ok && TV_BOOL(&ret), "ConnectEquipment -> true");
         if (!ok || !TV_BOOL(&ret))
@@ -336,6 +355,24 @@ int main(int argc, char** argv)
         CHECK(wnd != nullptr && ::IsWindowVisible(wnd), "окно дисплея создано и видимо");
         RECT rc; if (wnd) { ::GetWindowRect(wnd, &rc); printf("  окно: %ldx%ld @ (%ld,%ld)\n", rc.right - rc.left, rc.bottom - rc.top, rc.left, rc.top); }
     }
+
+    CHECK(WaitWebviewLogFrom(localMediaMark, L"local media playlist: 2 file(s)", 12000),
+          "локальная папка отсканирована, TXT проигнорирован");
+    CHECK(WebviewLogContainsFrom(localMediaMark,
+          L"https://app.localmedia/01%20%D0%B2%D0%B8%D0%B4%D0%B5%D0%BE.mp4"),
+          "кириллица и пробел в имени видео закодированы как UTF-8 URL");
+    CHECK(WebviewLogContainsFrom(localMediaMark, L"https://app.localmedia/02%20image.jpg"),
+          "JPG добавлен в плейлист");
+
+    // Изменения папки подхватываются без переподключения.
+    size_t mediaAddMark = WebviewLogSize();
+    CHECK(touchMedia(L"03 extra.webp"), "новый локальный файл создан");
+    CHECK(WaitWebviewLogFrom(mediaAddMark, L"local media playlist: 3 file(s)", 15000),
+          "новый файл подхвачен автоматическим сканированием");
+    ::DeleteFileW((mediaFolder + L"\\03 extra.webp").c_str());
+    size_t mediaRemoveMark = WebviewLogSize();
+    CHECK(WaitWebviewLogFrom(mediaRemoveMark, L"local media playlist: 2 file(s)", 15000),
+          "удалённый файл исчез из плейлиста");
 
     // --- StringOutputOnCustomerDisplay ---
     {
@@ -412,6 +449,9 @@ int main(int argc, char** argv)
         ::Sleep(500);
         HWND wnd = FindOwnDisplayWindow();
         CHECK(wnd == nullptr || !::IsWindowVisible(wnd), "окно дисплея закрыто");
+        CHECK(::GetFileAttributesW((mediaFolder + L"\\01 видео.mp4").c_str()) != INVALID_FILE_ATTRIBUTES &&
+              ::GetFileAttributesW((mediaFolder + L"\\02 image.jpg").c_str()) != INVALID_FILE_ATTRIBUTES,
+              "исходная папка и файлы не удалены драйвером");
     }
 
     // --- Одно окно на кассу: второе устройство не создаёт окно, ---
@@ -542,6 +582,12 @@ int main(int argc, char** argv)
         comp->CallAsFunc(comp->FindMethod((const WCHAR_T*)L"OutputHTML"), &ret, params, 2);
         CHECK(!TV_BOOL(&ret), "OutputHTML -> false (не поддерживается)");
     }
+
+    ::DeleteFileW((mediaFolder + L"\\03 extra.webp").c_str());
+    ::DeleteFileW((mediaFolder + L"\\02 image.jpg").c_str());
+    ::DeleteFileW((mediaFolder + L"\\01 видео.mp4").c_str());
+    ::DeleteFileW((mediaFolder + L"\\ignore.txt").c_str());
+    ::RemoveDirectoryW(mediaFolder.c_str());
 
     destroyObject(&comp);
     ::FreeLibrary(dll);

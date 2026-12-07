@@ -6,7 +6,7 @@
 'use strict'
 
 // Версия UI — в window, чтобы драйвер мог проверить по probe
-const UI_VERSION = '1.1.3.6'
+const UI_VERSION = '1.1.3.7'
 window.UI_VERSION = UI_VERSION
 
 /* Kiosk-режим: страница открыта драйвером (WebView2) — панель разработчика
@@ -376,6 +376,10 @@ function applyEvent(event) {
       state.screen = 'MEDIA'
       break
     }
+    case 'ads/playlist': {
+      setAdPlaylist(event.items)
+      break
+    }
     case 'demo/run': {
       if (!autoDemo) runDemoCycle()
       break
@@ -651,23 +655,29 @@ function renderError() {
 
 const ADS = [
   {
+    kind: 'image',
     template: 'productHero',
     image: 'assets/ad1.jpg',
     imageFull: 'assets/ad1_full.jpg',
   },
   {
+    kind: 'image',
     template: 'productHero',
     image: 'assets/ad2.jpg',
     imageFull: 'assets/ad2_full.jpg',
   },
 ]
 
+let localAds = []
+let failedAds = new Set()
 let waitingIndex = 0
 let shoppingIndex = 0
 let adsPaused = false
 let adTimerTick = 0
 const WAITING_AD_SEC = 8
 const SHOPPING_AD_SEC = 10
+const currentAdLayers = new Map()
+const currentAdItems = new Map()
 
 function el(tag, cls, html) {
   const n = document.createElement(tag)
@@ -712,73 +722,281 @@ function qrSvg(seed) {
   return `<svg viewBox="0 0 ${size} ${size}" fill="#111214" shape-rendering="crispEdges">${rects}</svg>`
 }
 
+function getAds() {
+  const source = localAds.length > 0 ? localAds : ADS
+  const available = source.filter((ad) => !failedAds.has(ad))
+  if (available.length > 0 || source === ADS) return available
+  // Все локальные файлы оказались битыми — не крутим их по кругу.
+  return ADS.filter((ad) => !failedAds.has(ad))
+}
+
+function setAdPlaylist(items) {
+  const next = Array.isArray(items) ? items.filter((item) =>
+    item && (item.kind === 'image' || item.kind === 'video') &&
+    typeof item.url === 'string' && item.url.length > 0
+  ).map((item) => ({ kind: item.kind, url: item.url })) : []
+
+  if (JSON.stringify(next) === JSON.stringify(localAds)) return
+  localAds = next
+  failedAds = new Set()
+  waitingIndex = 0
+  shoppingIndex = 0
+  adTimerTick = 0
+  setAd('waitingAdLayers', 0)
+  setAd('shoppingAdLayers', 0)
+  updateAdSelect(true)
+}
+
 function buildAd(ad, context) {
-  // Реклама = просто картинка на всю область (WAITING — полноэкранная,
+  // Реклама = картинка или видео на всю область (WAITING — полноэкранная,
   // SHOPPING — портретная версия на всю правую панель), без текста поверх
   const root = el('div', 'ad adImgFull')
-  const img = el('img', 'adImg', '')
-  img.src = context === 'waiting' ? (ad.imageFull || ad.image) : (ad.image || ad.imageFull)
-  root.appendChild(img)
+  if (ad.kind === 'video') {
+    const video = el('video', 'adVideo', '')
+    video.src = ad.url
+    video.muted = true
+    video.defaultMuted = true
+    video.playsInline = true
+    video.preload = 'auto'
+    root.appendChild(video)
+  } else {
+    const img = el('img', 'adImg', '')
+    img.src = ad.url || (context === 'waiting' ? (ad.imageFull || ad.image) : (ad.image || ad.imageFull))
+    root.appendChild(img)
+  }
   return root
 }
 
+function adVideos(ad) {
+  return ad && typeof ad.querySelectorAll === 'function' ? Array.from(ad.querySelectorAll('video')) : []
+}
+
+function pauseAd(ad) {
+  for (const video of adVideos(ad)) {
+    if (video.paused !== true && typeof video.pause === 'function') video.pause()
+  }
+}
+
+function disposeAd(ad) {
+  // Освобождаем декодер и сетевое соединение удалённого видео.
+  for (const video of adVideos(ad)) {
+    if (typeof video.pause === 'function') video.pause()
+    if (typeof video.removeAttribute === 'function') video.removeAttribute('src')
+    else video.src = ''
+    if (typeof video.load === 'function') video.load()
+  }
+  if (ad && typeof ad.remove === 'function') ad.remove()
+}
+
+function clearAd(hostId) {
+  const host = $(hostId)
+  const layers = new Set(Array.from(host.children || []))
+  const current = currentAdLayers.get(hostId)
+  if (current) layers.add(current)
+  for (const layer of layers) disposeAd(layer)
+  currentAdLayers.delete(hostId)
+  currentAdItems.delete(hostId)
+  renderDots()
+}
+
 function setAd(hostId, index) {
+  const ads = getAds()
+  if (ads.length === 0) {
+    clearAd(hostId)
+    return
+  }
+
   const host = $(hostId)
   const context = hostId === 'waitingAdLayers' ? 'waiting' : 'shopping'
-  const ad = buildAd(ADS[index % ADS.length], context)
+  const item = ads[((index % ads.length) + ads.length) % ads.length]
+  const old = currentAdLayers.get(hostId)
+  const ad = buildAd(item, context)
   ad.classList.add('adLayer')
-  host.appendChild(ad)
-  requestAnimationFrame(() => requestAnimationFrame(() => ad.classList.add('show')))
-  // убрать предыдущие слои (кроме текущего)
-  while (host.children.length > 1) {
-    const old = host.children[0]
+
+  if (old && old !== ad) {
     old.classList.remove('show')
-    setTimeout(() => old.remove(), 650)
-    if (host.children[0] === old && host.children.length > 1) host.removeChild(old)
+    pauseAd(old)
+    setTimeout(() => disposeAd(old), 650)
   }
+
+  currentAdLayers.set(hostId, ad)
+  currentAdItems.set(hostId, item)
+  host.appendChild(ad)
+  wireAdMedia(hostId, ad, item)
+  requestAnimationFrame(() => requestAnimationFrame(() => ad.classList.add('show')))
   renderDots()
+  syncAdPlayback()
+}
+
+function isCurrentAd(hostId, ad) {
+  return currentAdLayers.get(hostId) === ad
+}
+
+function activeAdHost() {
+  if (state.screen === 'WAITING') return 'waitingAdLayers'
+  if (state.screen === 'SHOPPING') return 'shoppingAdLayers'
+  return ''
+}
+
+function canPlayAd(hostId) {
+  return !adsPaused && !document.hidden && activeAdHost() === hostId
+}
+
+function handleAdError(hostId, ad, item) {
+  if (!isCurrentAd(hostId, ad)) return
+  failedAds.add(item)
+  const ads = getAds()
+  const fellBack = localAds.length > 0 && localAds.every((local) => failedAds.has(local))
+  adTimerTick = 0
+
+  if (fellBack) {
+    waitingIndex = 0
+    shoppingIndex = 0
+  } else {
+    waitingIndex = ads.length > 0 ? waitingIndex % ads.length : 0
+    shoppingIndex = ads.length > 0 ? shoppingIndex % ads.length : 0
+  }
+
+  for (const host of ['waitingAdLayers', 'shoppingAdLayers']) {
+    const shown = currentAdItems.get(host)
+    if (!shown) continue
+    const newIndex = ads.indexOf(shown)
+    if (newIndex >= 0) {
+      if (host === 'waitingAdLayers') waitingIndex = newIndex
+      else shoppingIndex = newIndex
+    } else {
+      setAd(host, host === 'waitingAdLayers' ? waitingIndex : shoppingIndex)
+    }
+  }
+  updateAdSelect()
+  renderDots()
+  syncAdPlayback()
+}
+
+function playAdVideo(hostId, ad, video) {
+  if (!canPlayAd(hostId) || !isCurrentAd(hostId, ad) || typeof video.play !== 'function') return
+  if (video.paused === false && !video.ended) return
+  try {
+    const playing = video.play()
+    if (playing && typeof playing.catch === 'function') {
+      playing.catch(() => {
+        // Abort при смене слоя/паузе — не признак битого файла.
+        if (canPlayAd(hostId) && isCurrentAd(hostId, ad)) handleAdError(hostId, ad, currentAdItems.get(hostId))
+      })
+    }
+  } catch (e) {
+    if (canPlayAd(hostId) && isCurrentAd(hostId, ad)) handleAdError(hostId, ad, currentAdItems.get(hostId))
+  }
+}
+
+function wireAdMedia(hostId, ad, item) {
+  const media = ad.querySelector(item.kind === 'video' ? 'video' : 'img')
+  if (!media || typeof media.addEventListener !== 'function') return
+  media.addEventListener('error', () => handleAdError(hostId, ad, item))
+  if (item.kind !== 'video') return
+  media.addEventListener('ended', () => {
+    if (!isCurrentAd(hostId, ad)) return
+    if (getAds().length === 1) {
+      media.currentTime = 0
+      playAdVideo(hostId, ad, media)
+    } else if (canPlayAd(hostId)) {
+      nextAd(hostId,
+        () => hostId === 'waitingAdLayers' ? waitingIndex : shoppingIndex,
+        (v) => { if (hostId === 'waitingAdLayers') waitingIndex = v; else shoppingIndex = v })
+    }
+  })
+}
+
+function syncAdPlayback() {
+  for (const [hostId, ad] of Array.from(currentAdLayers)) {
+    const video = typeof ad.querySelector === 'function' ? ad.querySelector('video') : null
+    if (!video) continue
+    if (!canPlayAd(hostId)) {
+      if (video.paused !== true && typeof video.pause === 'function') video.pause()
+      continue
+    }
+    if (video.ended) {
+      if (getAds().length > 1) {
+        nextAd(hostId,
+          () => hostId === 'waitingAdLayers' ? waitingIndex : shoppingIndex,
+          (v) => { if (hostId === 'waitingAdLayers') waitingIndex = v; else shoppingIndex = v })
+        continue
+      }
+      video.currentTime = 0
+    }
+    playAdVideo(hostId, ad, video)
+  }
+}
+
+function updateAdSelect(reset = false) {
+  const select = $('devAdSelect')
+  const previous = reset ? '' : select.value
+  select.innerHTML = '<option value="">— авто —</option>'
+  getAds().forEach((ad, i) => {
+    const option = el('option')
+    option.value = String(i)
+    option.textContent = ad.kind === 'video' ? `Видео ${i + 1}` :
+      (localAds.length > 0 ? `Картинка ${i + 1}` : `Креатив ${i + 1}`)
+    select.appendChild(option)
+  })
+  select.value = previous !== '' && Number(previous) < getAds().length ? previous : ''
 }
 
 function renderDots() {
   const dots = $('waDots')
   dots.innerHTML = ''
-  ADS.forEach((_, i) => {
+  getAds().forEach((_, i) => {
     const d = el('span', 'waDot' + (i === waitingIndex ? ' active' : ''))
     dots.appendChild(d)
   })
 }
 
 function nextAd(hostId, getCurrent, setCurrent) {
-  setCurrent((getCurrent() + 1) % ADS.length)
+  const ads = getAds()
+  adTimerTick = 0
+  if (ads.length === 0) {
+    clearAd(hostId)
+    return
+  }
+  setCurrent((getCurrent() + 1) % ads.length)
   setAd(hostId, getCurrent())
 }
 
 let lastScreenForAds = ''
 
 function syncAds() {
-  // первичная инициализация слоёв
-  if ($('waitingAdLayers').children.length === 0) setAd('waitingAdLayers', waitingIndex)
-  if ($('shoppingAdLayers').children.length === 0) setAd('shoppingAdLayers', shoppingIndex)
+  const ads = getAds()
+  for (const host of ['waitingAdLayers', 'shoppingAdLayers']) {
+    const getCurrent = host === 'waitingAdLayers' ? () => waitingIndex : () => shoppingIndex
+    const setCurrent = host === 'waitingAdLayers' ? (v) => (waitingIndex = v) : (v) => (shoppingIndex = v)
+    if (ads.length === 0) {
+      if (currentAdLayers.has(host)) clearAd(host)
+      continue
+    }
+    setCurrent(getCurrent() % ads.length)
+    if (!currentAdLayers.has(host) || !ads.includes(currentAdItems.get(host))) setAd(host, getCurrent())
+  }
 
   if (lastScreenForAds !== state.screen) {
     lastScreenForAds = state.screen
     adTimerTick = 0 // сброс накопителя при смене экрана
   }
 
-  if (!adsPaused) {
+  if (!adsPaused && !document.hidden) {
     if (state.screen === 'WAITING') {
-      if (adTimerTick >= WAITING_AD_SEC) {
-        adTimerTick = 0
+      if (adTimerTick >= WAITING_AD_SEC && currentAdItems.get('waitingAdLayers')?.kind !== 'video') {
         nextAd('waitingAdLayers', () => waitingIndex, (v) => (waitingIndex = v))
       }
     } else if (state.screen === 'SHOPPING') {
-      if (adTimerTick >= SHOPPING_AD_SEC) {
-        adTimerTick = 0
+      if (adTimerTick >= SHOPPING_AD_SEC && currentAdItems.get('shoppingAdLayers')?.kind !== 'video') {
         nextAd('shoppingAdLayers', () => shoppingIndex, (v) => (shoppingIndex = v))
       }
     }
   }
+  syncAdPlayback()
 }
+
+document.addEventListener('visibilitychange', syncAds)
 
 /* ============================ ЧАСЫ (WAITING) ============================ */
 
@@ -889,11 +1107,14 @@ function wireDevPanel() {
   $('btnAdPause').addEventListener('click', () => {
     adsPaused = !adsPaused
     $('btnAdPause').textContent = adsPaused ? 'Пуск' : 'Пауза'
+    syncAdPlayback()
   })
   $('devAdSelect').addEventListener('change', (e) => {
     const v = e.target.value
     if (v === '') return
     const idx = parseInt(v, 10)
+    if (!Number.isInteger(idx) || idx < 0 || idx >= getAds().length) return
+    adTimerTick = 0
     if (state.screen === 'WAITING') { waitingIndex = idx; setAd('waitingAdLayers', idx) }
     else { shoppingIndex = idx; setAd('shoppingAdLayers', idx) }
   })
@@ -924,7 +1145,7 @@ window.addEventListener('resize', fitStage)
 wireDevPanel()
 fitStage()
 render()
-setInterval(() => { adTimerTick++; syncAds() }, 1000)
+setInterval(() => { if (!document.hidden) adTimerTick++; syncAds() }, 1000)
 if (autoDemo) autoLoop()
 
 /* Мост для драйвера: события приходят двумя путями —

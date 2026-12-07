@@ -49,6 +49,7 @@ const wchar_t* kWindowTitle = L"Дисплей покупателя"; // заг�
 constexpr UINT WM_APP_SETTINGS = WM_APP + 1;
 constexpr UINT WM_APP_CONTENT  = WM_APP + 2;
 constexpr UINT WM_APP_POS      = WM_APP + 3; // очередь JS-событий интерфейса
+constexpr UINT WM_APP_LOCAL_MEDIA = WM_APP + 4; // пересканирование локальной рекламы
 constexpr UINT TIMER_PAID_CLEAR = 3;          // очистка чека после «ВНЕСЕНО»
 // (свой id: 2 занят циклом демонстрации — совпадение ловило первый тик
 // демо-таймера в ветку чистки и молча убивало оба)
@@ -73,6 +74,21 @@ struct SettingsCopyData
     UINT32 textColor;
     UINT32 accentColor;
     int    soundEnabled;   // 0/1
+};
+
+// Путь передаём отдельным пакетом переменной длины: исходный SettingsCopyData
+// остаётся прежним для совместимости с уже открытыми окнами другой версии.
+constexpr UINT32 kMediaFolderMagic = 0x43444E4D; // 'CDNM'
+UINT MediaFolderMessageId()
+{
+    static UINT id = ::RegisterWindowMessageW(L"CustomerDisplayNative.ReconfigureMediaFolder");
+    return id;
+}
+struct MediaFolderCopyData
+{
+    UINT32 magic;
+    UINT32 size;
+    UINT32 pathChars;       // без завершающего нуля; далее UTF-16 строка
 };
 
 // Высоты шрифтов относительно высоты клиента (до масштаба)
@@ -248,6 +264,9 @@ struct DisplayWindow::Impl
     std::wstring mediaDir;      // медиафайлы устройства — https://app.media/
     std::wstring userDataDir;   // профиль WebView2 (temp, на устройство)
     std::vector<std::wstring> pendingJs; // события до готовности страницы
+    std::wstring localMediaMappedFolder; // успешный маппинг app.localmedia
+    std::wstring localMediaPlaylistJson; // последний отправленный плейлист
+    HANDLE localMediaTimer = nullptr;    // thread-pool timer → WM_APP_LOCAL_MEDIA
 
     Impl()
     {
@@ -661,6 +680,194 @@ void WvLog(const std::wstring& msg)
     }
 }
 
+// ------------------------------------------------------------------ локальная реклама
+
+std::wstring JsonEscapeWide(const std::wstring& value)
+{
+    std::wstring out;
+    for (wchar_t c : value)
+    {
+        switch (c)
+        {
+        case L'\\': out += L"\\\\"; break;
+        case L'"':  out += L"\\\""; break;
+        case L'\b': out += L"\\b"; break;
+        case L'\f': out += L"\\f"; break;
+        case L'\n': out += L"\\n"; break;
+        case L'\r': out += L"\\r"; break;
+        case L'\t': out += L"\\t"; break;
+        default:
+            if (c < 32)
+            {
+                wchar_t b[8] = { 0 };
+                ::swprintf(b, 8, L"\\u%04X", (unsigned)c);
+                out += b;
+            }
+            else out += c;
+        }
+    }
+    return out;
+}
+
+std::wstring UrlEncodeFileName(const std::wstring& name)
+{
+    static const char* hex = "0123456789ABCDEF";
+    const std::string utf8 = WideToUtf8(name);
+    std::wstring out;
+    for (unsigned char c : utf8)
+    {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '~')
+            out += (wchar_t)c;
+        else
+        {
+            out += L'%';
+            out += (wchar_t)hex[c >> 4];
+            out += (wchar_t)hex[c & 15];
+        }
+    }
+    return out;
+}
+
+const wchar_t* LocalMediaKind(const std::wstring& name)
+{
+    size_t dot = name.find_last_of(L'.');
+    if (dot == std::wstring::npos)
+        return nullptr;
+    const std::wstring ext = name.substr(dot);
+    static const wchar_t* const images[] = {
+        L".jpg", L".jpeg", L".png", L".bmp", L".gif", L".webp"
+    };
+    for (const wchar_t* candidate : images)
+        if (_wcsicmp(ext.c_str(), candidate) == 0)
+            return L"image";
+    if (_wcsicmp(ext.c_str(), L".mp4") == 0 || _wcsicmp(ext.c_str(), L".webm") == 0)
+        return L"video";
+    return nullptr;
+}
+
+struct LocalMediaEntry
+{
+    std::wstring name;
+    const wchar_t* kind;
+};
+
+std::wstring ScanLocalMediaPlaylist(const std::wstring& folder, size_t& fileCount)
+{
+    fileCount = 0;
+    std::vector<LocalMediaEntry> files;
+    if (!folder.empty())
+    {
+        std::wstring pattern = folder;
+        if (pattern.back() != L'\\' && pattern.back() != L'/') pattern += L'\\';
+        pattern += L'*';
+        WIN32_FIND_DATAW fd;
+        HANDLE h = ::FindFirstFileW(pattern.c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    continue;
+                const wchar_t* kind = LocalMediaKind(fd.cFileName);
+                if (kind)
+                    files.push_back({ fd.cFileName, kind });
+            } while (::FindNextFileW(h, &fd));
+            ::FindClose(h);
+        }
+    }
+    std::sort(files.begin(), files.end(), [](const LocalMediaEntry& a, const LocalMediaEntry& b) {
+        int ci = _wcsicmp(a.name.c_str(), b.name.c_str());
+        return ci != 0 ? ci < 0 : a.name < b.name;
+    });
+
+    std::wstring json = L"{\"type\":\"ads/playlist\",\"items\":[";
+    for (const auto& file : files)
+    {
+        if (fileCount) json += L',';
+        json += L"{\"kind\":\"";
+        json += file.kind;
+        json += L"\",\"url\":\"https://app.localmedia/" +
+                JsonEscapeWide(UrlEncodeFileName(file.name)) + L"\"}";
+        ++fileCount;
+    }
+    json += L"]}";
+    return json;
+}
+
+void CALLBACK LocalMediaTimerCallback(PVOID parameter, BOOLEAN)
+{
+    // Callback не обращается к Impl: после WM_CLOSE PostMessage просто вернёт FALSE.
+    ::PostMessageW((HWND)parameter, WM_APP_LOCAL_MEDIA, 0, 0);
+}
+
+void RefreshLocalMediaPlaylist(Impl* impl, bool force)
+{
+    // GUI-поток. Если маппинг не удался, отдаём пустой список — встроенная реклама.
+    const bool canRead = impl->settings.mediaFolder.empty() ||
+        _wcsicmp(impl->localMediaMappedFolder.c_str(), impl->settings.mediaFolder.c_str()) == 0;
+    size_t fileCount = 0;
+    std::wstring json = canRead
+        ? ScanLocalMediaPlaylist(impl->settings.mediaFolder, fileCount)
+        : ScanLocalMediaPlaylist(L"", fileCount);
+    if (!force && json == impl->localMediaPlaylistJson)
+        return;
+    impl->localMediaPlaylistJson = json;
+
+    bool ready;
+    HWND hwnd;
+    ::EnterCriticalSection(&impl->lock);
+    impl->pendingJs.push_back(json);
+    ready = impl->wvReady && impl->wv;
+    hwnd = impl->hwnd;
+    ::LeaveCriticalSection(&impl->lock);
+    if (ready && hwnd)
+        ::PostMessageW(hwnd, WM_APP_POS, 0, 0);
+    WvLog(L"local media playlist: " + std::to_wstring(fileCount) + L" file(s) " + json);
+}
+
+void RefreshLocalMediaMapping(Impl* impl)
+{
+    // GUI-поток; до создания WebView маппинг выполнит AttachWebview.
+    if (!impl->wv)
+        return;
+    if (_wcsicmp(impl->localMediaMappedFolder.c_str(), impl->settings.mediaFolder.c_str()) == 0)
+    {
+        RefreshLocalMediaPlaylist(impl, false);
+        return;
+    }
+
+    ComPtr<ICoreWebView2_3> wv3;
+    if (FAILED(impl->wv->QueryInterface(IID_PPV_ARGS(&wv3))) || !wv3)
+    {
+        WvLog(L"map app.localmedia FAILED: ICoreWebView2_3 not available");
+        RefreshLocalMediaPlaylist(impl, true);
+        return;
+    }
+    if (!impl->localMediaMappedFolder.empty())
+        wv3->ClearVirtualHostNameToFolderMapping(L"app.localmedia");
+    impl->localMediaMappedFolder.clear();
+
+    if (!impl->settings.mediaFolder.empty())
+    {
+        HRESULT hr = wv3->SetVirtualHostNameToFolderMapping(
+            L"app.localmedia", impl->settings.mediaFolder.c_str(),
+            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+        if (SUCCEEDED(hr))
+        {
+            impl->localMediaMappedFolder = impl->settings.mediaFolder;
+            WvLog(L"map app.localmedia OK: " + impl->settings.mediaFolder);
+        }
+        else
+        {
+            wchar_t b[64] = { 0 };
+            ::swprintf(b, 64, L"map app.localmedia FAILED hr=0x%08X", (unsigned)hr);
+            WvLog(b);
+        }
+    }
+    RefreshLocalMediaPlaylist(impl, true);
+}
+
 /** Рекурсивное создание каталога (родители тоже) */
 bool EnsureDirTree(const std::wstring& path)
 {
@@ -832,6 +1039,7 @@ HRESULT AttachWebview(Impl* impl, ICoreWebView2Controller* ctrl)
                             {
                                 WvLog(L"ICoreWebView2_3 not available");
                             }
+                            RefreshLocalMediaMapping(impl);
                             RECT rc;
                             ::GetClientRect(impl->hwnd, &rc);
                             impl->wvController->put_Bounds(rc);
@@ -1047,6 +1255,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             // перепозиционирование (монитор мог измениться); без topmost
             RepositionDisplayWindow(hwnd, impl);
+            RefreshLocalMediaMapping(impl);
         }
         return 0;
 
@@ -1076,6 +1285,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     // посылающий экземпляр шлёт настройки с каждым событием
                     bool changed;
                     ::EnterCriticalSection(&impl->lock);
+                    st.mediaFolder = impl->settings.mediaFolder;
                     changed = impl->settings.monitorIndex != st.monitorIndex ||
                               impl->settings.fullscreen   != st.fullscreen   ||
                               impl->settings.barHeightPct != st.barHeightPct ||
@@ -1091,6 +1301,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     {
                         WvLog(L"reconfigured by foreign instance (WM_COPYDATA)");
                         RepositionDisplayWindow(hwnd, impl);
+                    }
+                    return TRUE;
+                }
+            }
+            else if (cds && cds->dwData == (ULONG_PTR)MediaFolderMessageId() &&
+                     cds->cbData >= sizeof(MediaFolderCopyData) && cds->lpData)
+            {
+                const MediaFolderCopyData* m = (const MediaFolderCopyData*)cds->lpData;
+                if (m->magic == kMediaFolderMagic && m->size == cds->cbData &&
+                    m->pathChars == (cds->cbData - sizeof(MediaFolderCopyData)) / sizeof(wchar_t) &&
+                    (cds->cbData - sizeof(MediaFolderCopyData)) % sizeof(wchar_t) == 0)
+                {
+                    const wchar_t* path = (const wchar_t*)((const uint8_t*)m + sizeof(MediaFolderCopyData));
+                    std::wstring folder(path, m->pathChars);
+                    bool changed;
+                    ::EnterCriticalSection(&impl->lock);
+                    changed = impl->settings.mediaFolder != folder;
+                    impl->settings.mediaFolder = folder;
+                    ::LeaveCriticalSection(&impl->lock);
+                    if (changed)
+                    {
+                        WvLog(L"media folder reconfigured by foreign instance");
+                        RefreshLocalMediaMapping(impl);
                     }
                     return TRUE;
                 }
@@ -1189,6 +1422,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         break;
 
+    case WM_APP_LOCAL_MEDIA:
+        RefreshLocalMediaPlaylist(impl, false);
+        return 0;
+
     case WM_APP_POS:
         if (impl->wvReady && impl->wv)
         {
@@ -1278,11 +1515,21 @@ unsigned __stdcall DisplayThreadProc(void* p)
 
     // интерфейс покупателя (WebView2); при отсутствии рантайма — GDI-фоллбэк
     StartWebView2(impl);
+    if (!::CreateTimerQueueTimer(&impl->localMediaTimer, nullptr,
+                                 LocalMediaTimerCallback, impl->hwnd,
+                                 10000, 10000, WT_EXECUTEDEFAULT))
+        WvLog(L"local media thread-pool timer: creation FAILED");
 
     MSG msg;
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
         ::TranslateMessage(&msg);
         ::DispatchMessageW(&msg);
+    }
+
+    if (impl->localMediaTimer)
+    {
+        ::DeleteTimerQueueTimer(nullptr, impl->localMediaTimer, nullptr);
+        impl->localMediaTimer = nullptr;
     }
 
     // COM-объекты WebView2 освобождаем в GUI-потоке
@@ -1374,6 +1621,8 @@ bool DisplayWindow::Start(const DisplaySettings& settings, const std::wstring& d
     impl->wvReady = false;
     impl->gdiFallback = false;
     impl->controllerRetried = false;
+    impl->localMediaMappedFolder.clear();
+    impl->localMediaPlaylistJson.clear();
     impl->lastError.clear();
     ::LeaveCriticalSection(&impl->lock);
 
@@ -1599,10 +1848,33 @@ bool SendSettingsToDisplayWindow(HWND hwnd, const DisplaySettings& settings)
     // окно может принадлежать другому процессу (и даже «зависнуть») —
     // передаём с таймаутом, чтобы не подвесить кассу
     DWORD_PTR result = 0;
-    return ::SendMessageTimeoutW(hwnd, WM_COPYDATA,
+    bool accepted = ::SendMessageTimeoutW(hwnd, WM_COPYDATA,
                                  (WPARAM)::GetCurrentProcessId(), (LPARAM)&cds,
                                  SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG,
                                  1500, &result) != 0 && result != 0;
+    if (!accepted || settings.mediaFolder.size() > 32767)
+        return accepted;
+
+    MediaFolderCopyData header = {};
+    header.magic = kMediaFolderMagic;
+    header.pathChars = (UINT32)settings.mediaFolder.size();
+    header.size = (UINT32)(sizeof(header) + settings.mediaFolder.size() * sizeof(wchar_t));
+    std::vector<uint8_t> bytes(header.size);
+    memcpy(bytes.data(), &header, sizeof(header));
+    if (!settings.mediaFolder.empty())
+        memcpy(bytes.data() + sizeof(header), settings.mediaFolder.data(),
+               settings.mediaFolder.size() * sizeof(wchar_t));
+
+    COPYDATASTRUCT mediaCds = {};
+    mediaCds.dwData = (ULONG_PTR)MediaFolderMessageId();
+    mediaCds.cbData = header.size;
+    mediaCds.lpData = bytes.data();
+    result = 0;
+    ::SendMessageTimeoutW(hwnd, WM_COPYDATA,
+                          (WPARAM)::GetCurrentProcessId(), (LPARAM)&mediaCds,
+                          SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG,
+                          1500, &result);
+    return true;
 }
 
 } // namespace cdp
